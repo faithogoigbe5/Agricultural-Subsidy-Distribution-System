@@ -1,33 +1,3 @@
-
-;; title: agricultural-subsidy-distrubution-system
-;; version:
-;; summary:
-;; description:
-
-;; traits
-;;
-
-;; token definitions
-;;
-
-;; constants
-;;
-
-;; data vars
-;;
-
-;; data maps
-;;
-
-;; public functions
-;;
-
-;; read only functions
-;;
-
-;; private functions
-;;
-
 (define-constant CONTRACT_OWNER tx-sender)
 (define-constant ERR_UNAUTHORIZED (err u100))
 (define-constant ERR_FARMER_NOT_FOUND (err u101))
@@ -313,4 +283,106 @@
 
 (define-read-only (calculate-potential-subsidy (yield uint))
   (calculate-subsidy yield)
+)
+
+(define-constant PERFORMANCE_WEIGHT_ACCURACY u40)
+(define-constant PERFORMANCE_WEIGHT_CONSISTENCY u35)
+(define-constant PERFORMANCE_WEIGHT_CLAIMS u25)
+(define-constant MIN_REPORTS_FOR_RATING u3)
+
+(define-map performance-ratings
+  { farmer-id: principal }
+  {
+    accuracy-score: uint,
+    consistency-score: uint,
+    claims-score: uint,
+    total-reports: uint,
+    accurate-reports: uint,
+    consecutive-seasons: uint,
+    last-rating-update: uint,
+    performance-score: uint
+  }
+)
+
+(define-public (update-performance-rating (farmer-id principal) (season uint) (accuracy-bonus bool))
+  (let ((current-rating (default-to 
+          {
+            accuracy-score: u50,
+            consistency-score: u50,
+            claims-score: u50,
+            total-reports: u0,
+            accurate-reports: u0,
+            consecutive-seasons: u0,
+            last-rating-update: u0,
+            performance-score: u50
+          }
+          (map-get? performance-ratings { farmer-id: farmer-id }))))
+    (let ((new-total-reports (+ (get total-reports current-rating) u1))
+          (new-accurate-reports (if accuracy-bonus 
+            (+ (get accurate-reports current-rating) u1)
+            (get accurate-reports current-rating)))
+          (new-consecutive-seasons (if (is-eq (get last-rating-update current-rating) (- season u1))
+            (+ (get consecutive-seasons current-rating) u1)
+            u1)))
+      (let ((accuracy-score (if (>= new-total-reports MIN_REPORTS_FOR_RATING)
+              (/ (* new-accurate-reports u100) new-total-reports)
+              u50))
+            (consistency-score (if (>= (* new-consecutive-seasons u10) u100) 
+                                u100 
+                                (* new-consecutive-seasons u10)))
+            (claims-score (calculate-claims-score farmer-id)))
+        (let ((performance-score (/ (+ (* accuracy-score PERFORMANCE_WEIGHT_ACCURACY)
+                                      (* consistency-score PERFORMANCE_WEIGHT_CONSISTENCY)
+                                      (* claims-score PERFORMANCE_WEIGHT_CLAIMS))
+                                   u100)))
+          (map-set performance-ratings
+            { farmer-id: farmer-id }
+            {
+              accuracy-score: accuracy-score,
+              consistency-score: consistency-score,
+              claims-score: claims-score,
+              total-reports: new-total-reports,
+              accurate-reports: new-accurate-reports,
+              consecutive-seasons: new-consecutive-seasons,
+              last-rating-update: season,
+              performance-score: performance-score
+            })
+          (ok performance-score)))))
+  )
+(define-private (calculate-claims-score (farmer-id principal))
+  (match (map-get? farmers { farmer-id: farmer-id })
+    farmer-data
+    (if (> (get total-received farmer-data) u0)
+      (let ((claim-frequency (/ (get total-received farmer-data) u1000)))
+        (if (> (+ u30 (* claim-frequency u10)) u100)
+          u100
+          (+ u30 (* claim-frequency u10))))
+      u30)
+    u0)
+)
+
+(define-private (calculate-enhanced-subsidy (base-yield uint) (farmer-id principal))
+  (let ((base-subsidy (calculate-subsidy base-yield)))
+    (match (map-get? performance-ratings { farmer-id: farmer-id })
+      rating-data
+      (let ((performance-score (get performance-score rating-data)))
+        (if (>= performance-score u75)
+          (+ base-subsidy (/ (* base-subsidy u20) u100))
+          (if (>= performance-score u50)
+            base-subsidy
+            (- base-subsidy (/ (* base-subsidy u10) u100)))))
+      base-subsidy))
+)
+
+(define-read-only (get-farmer-performance (farmer-id principal))
+  (map-get? performance-ratings { farmer-id: farmer-id })
+)
+
+(define-read-only (get-performance-multiplier (farmer-id principal))
+  (match (map-get? performance-ratings { farmer-id: farmer-id })
+    rating-data
+    (let ((score (get performance-score rating-data)))
+      (if (>= score u75) u120
+        (if (>= score u50) u100 u90)))
+    u100)
 )
