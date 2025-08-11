@@ -8,6 +8,12 @@
 (define-constant ERR_ALREADY_CLAIMED (err u106))
 (define-constant ERR_INVALID_AMOUNT (err u107))
 
+(define-constant ERR_INVALID_VOTE (err u108))
+(define-constant ERR_SELF_VOTE (err u109))
+(define-constant ERR_ALREADY_VOTED (err u110))
+(define-constant ERR_VOTER_NOT_VERIFIED (err u111))
+(define-constant MIN_VOTES_FOR_REPUTATION u3)
+
 (define-data-var contract-balance uint u0)
 (define-data-var total-farmers uint u0)
 (define-data-var total-subsidies-paid uint u0)
@@ -385,4 +391,89 @@
       (if (>= score u75) u120
         (if (>= score u50) u100 u90)))
     u100)
+)
+
+(define-map farmer-reputation
+  { farmer-id: principal }
+  {
+    positive-votes: uint,
+    negative-votes: uint,
+    total-votes: uint,
+    reputation-score: uint,
+    last-updated: uint
+  }
+)
+
+(define-map voting-records
+  { voter-id: principal, target-id: principal }
+  {
+    vote-type: bool,
+    vote-block: uint,
+    can-revote: bool
+  }
+)
+
+(define-public (cast-reputation-vote (target-farmer principal) (positive-vote bool))
+  (let ((voter-id tx-sender))
+    (asserts! (not (is-eq voter-id target-farmer)) ERR_SELF_VOTE)
+    (asserts! (is-farmer-verified voter-id) ERR_VOTER_NOT_VERIFIED)
+    (asserts! (is-farmer-verified target-farmer) ERR_FARMER_NOT_FOUND)
+    (asserts! (is-none (map-get? voting-records { voter-id: voter-id, target-id: target-farmer })) 
+              ERR_ALREADY_VOTED)
+    
+    (let ((current-rep (default-to 
+            { positive-votes: u0, negative-votes: u0, total-votes: u0, 
+              reputation-score: u50, last-updated: u0 }
+            (map-get? farmer-reputation { farmer-id: target-farmer }))))
+      
+      (let ((new-positive (if positive-vote 
+                            (+ (get positive-votes current-rep) u1)
+                            (get positive-votes current-rep)))
+            (new-negative (if positive-vote 
+                            (get negative-votes current-rep)
+                            (+ (get negative-votes current-rep) u1)))
+            (new-total (+ (get total-votes current-rep) u1)))
+        
+        (let ((new-score (if (>= new-total MIN_VOTES_FOR_REPUTATION)
+                           (/ (* new-positive u100) new-total)
+                           u50)))
+          
+          (map-set farmer-reputation
+            { farmer-id: target-farmer }
+            {
+              positive-votes: new-positive,
+              negative-votes: new-negative,
+              total-votes: new-total,
+              reputation-score: new-score,
+              last-updated: stacks-block-height
+            })
+          
+          (map-set voting-records
+            { voter-id: voter-id, target-id: target-farmer }
+            {
+              vote-type: positive-vote,
+              vote-block: stacks-block-height,
+              can-revote: false
+            })
+          
+          (ok new-score))))
+  )
+)
+
+(define-read-only (get-farmer-reputation (farmer-id principal))
+  (map-get? farmer-reputation { farmer-id: farmer-id })
+)
+
+(define-read-only (get-voting-record (voter-id principal) (target-id principal))
+  (map-get? voting-records { voter-id: voter-id, target-id: target-id })
+)
+
+(define-read-only (calculate-reputation-bonus (farmer-id principal))
+  (match (map-get? farmer-reputation { farmer-id: farmer-id })
+    rep-data
+    (let ((score (get reputation-score rep-data)))
+      (if (>= score u80) u15
+        (if (>= score u60) u10
+          (if (<= score u30) (- u0 u5) u0))))
+    u0)
 )
