@@ -14,6 +14,13 @@
 (define-constant ERR_VOTER_NOT_VERIFIED (err u111))
 (define-constant MIN_VOTES_FOR_REPUTATION u3)
 
+(define-constant ERR_POLICY_NOT_FOUND (err u112))
+(define-constant ERR_CLAIM_ALREADY_FILED (err u113))
+(define-constant ERR_POLICY_EXPIRED (err u114))
+(define-constant ERR_INSUFFICIENT_COVERAGE (err u115))
+(define-constant INSURANCE_PREMIUM_RATE u5)
+(define-constant CLAIM_PROCESSING_BLOCKS u144)
+
 (define-data-var contract-balance uint u0)
 (define-data-var total-farmers uint u0)
 (define-data-var total-subsidies-paid uint u0)
@@ -477,3 +484,95 @@
           (if (<= score u30) (- u0 u5) u0))))
     u0)
 )
+
+
+(define-map insurance-policies
+  { policy-id: uint }
+  {
+    farmer-id: principal,
+    coverage-amount: uint,
+    premium-paid: uint,
+    start-block: uint,
+    end-block: uint,
+    active: bool
+  }
+)
+
+(define-map insurance-claims
+  { farmer-id: principal, policy-id: uint }
+  {
+    claim-amount: uint,
+    filed-block: uint,
+    evidence-sensor-id: uint,
+    processed: bool,
+    approved: bool
+  }
+)
+
+(define-data-var next-policy-id uint u1)
+
+(define-public (purchase-crop-insurance (coverage-amount uint) (duration-blocks uint))
+  (let ((farmer-id tx-sender)
+        (policy-id (var-get next-policy-id))
+        (premium (* coverage-amount INSURANCE_PREMIUM_RATE))
+        (premium-cost (/ premium u100)))
+    (asserts! (is-farmer-verified farmer-id) ERR_FARMER_NOT_FOUND)
+    (asserts! (>= (stx-get-balance farmer-id) premium-cost) ERR_INSUFFICIENT_FUNDS)
+    (try! (stx-transfer? premium-cost farmer-id (as-contract tx-sender)))
+    (map-set insurance-policies
+      { policy-id: policy-id }
+      {
+        farmer-id: farmer-id,
+        coverage-amount: coverage-amount,
+        premium-paid: premium-cost,
+        start-block: stacks-block-height,
+        end-block: (+ stacks-block-height duration-blocks),
+        active: true
+      })
+    (var-set next-policy-id (+ policy-id u1))
+    (ok policy-id)))
+
+(define-public (file-insurance-claim (policy-id uint) (claim-amount uint) (sensor-id uint))
+  (let ((farmer-id tx-sender))
+    (match (map-get? insurance-policies { policy-id: policy-id })
+      policy-data
+      (begin
+        (asserts! (is-eq farmer-id (get farmer-id policy-data)) ERR_UNAUTHORIZED)
+        (asserts! (get active policy-data) ERR_POLICY_EXPIRED)
+        (asserts! (<= stacks-block-height (get end-block policy-data)) ERR_POLICY_EXPIRED)
+        (asserts! (<= claim-amount (get coverage-amount policy-data)) ERR_INSUFFICIENT_COVERAGE)
+        (asserts! (is-none (map-get? insurance-claims { farmer-id: farmer-id, policy-id: policy-id })) 
+                  ERR_CLAIM_ALREADY_FILED)
+        (map-set insurance-claims
+          { farmer-id: farmer-id, policy-id: policy-id }
+          {
+            claim-amount: claim-amount,
+            filed-block: stacks-block-height,
+            evidence-sensor-id: sensor-id,
+            processed: false,
+            approved: false
+          })
+        (ok true))
+      ERR_POLICY_NOT_FOUND)))
+
+(define-public (process-insurance-claim (farmer-id principal) (policy-id uint) (approve bool))
+  (begin
+    (asserts! (is-eq tx-sender CONTRACT_OWNER) ERR_UNAUTHORIZED)
+    (match (map-get? insurance-claims { farmer-id: farmer-id, policy-id: policy-id })
+      claim-data
+      (let ((claim-amount (get claim-amount claim-data)))
+        (map-set insurance-claims
+          { farmer-id: farmer-id, policy-id: policy-id }
+          (merge claim-data { processed: true, approved: approve }))
+        (if approve
+          (begin
+            (try! (as-contract (stx-transfer? claim-amount tx-sender farmer-id)))
+            (ok claim-amount))
+          (ok u0)))
+      ERR_CLAIM_ALREADY_FILED)))
+
+(define-read-only (get-insurance-policy (policy-id uint))
+  (map-get? insurance-policies { policy-id: policy-id }))
+
+(define-read-only (get-insurance-claim (farmer-id principal) (policy-id uint))
+  (map-get? insurance-claims { farmer-id: farmer-id, policy-id: policy-id }))
