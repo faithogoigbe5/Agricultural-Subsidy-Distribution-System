@@ -21,6 +21,13 @@
 (define-constant INSURANCE_PREMIUM_RATE u5)
 (define-constant CLAIM_PROCESSING_BLOCKS u144)
 
+(define-constant ERR_EQUIPMENT_NOT_FOUND (err u116))
+(define-constant ERR_EQUIPMENT_NOT_AVAILABLE (err u117))
+(define-constant ERR_EQUIPMENT_ALREADY_RENTED (err u118))
+(define-constant ERR_NOT_EQUIPMENT_OWNER (err u119))
+(define-constant ERR_NO_ACTIVE_RENTAL (err u120))
+(define-constant MIN_RENTAL_RATE u1000)
+
 (define-data-var contract-balance uint u0)
 (define-data-var total-farmers uint u0)
 (define-data-var total-subsidies-paid uint u0)
@@ -576,3 +583,110 @@
 
 (define-read-only (get-insurance-claim (farmer-id principal) (policy-id uint))
   (map-get? insurance-claims { farmer-id: farmer-id, policy-id: policy-id }))
+
+(define-map equipment-registry
+  { equipment-id: uint }
+  {
+    owner-id: principal,
+    equipment-type: (string-ascii 30),
+    daily-rate: uint,
+    available: bool,
+    total-rentals: uint,
+    total-earned: uint
+  }
+)
+
+(define-map rental-records
+  { equipment-id: uint, renter-id: principal }
+  {
+    start-block: uint,
+    rental-rate: uint,
+    deposit-paid: uint,
+    active: bool
+  }
+)
+
+(define-data-var next-equipment-id uint u1)
+
+(define-public (list-equipment (equipment-type (string-ascii 30)) (daily-rate uint))
+  (let ((equipment-id (var-get next-equipment-id))
+        (owner-id tx-sender))
+    (asserts! (is-farmer-verified owner-id) ERR_FARMER_NOT_FOUND)
+    (asserts! (>= daily-rate MIN_RENTAL_RATE) ERR_INVALID_AMOUNT)
+    (map-set equipment-registry
+      { equipment-id: equipment-id }
+      {
+        owner-id: owner-id,
+        equipment-type: equipment-type,
+        daily-rate: daily-rate,
+        available: true,
+        total-rentals: u0,
+        total-earned: u0
+      })
+    (var-set next-equipment-id (+ equipment-id u1))
+    (ok equipment-id)))
+
+(define-public (rent-equipment (equipment-id uint) (rental-days uint))
+  (let ((renter-id tx-sender))
+    (asserts! (is-farmer-verified renter-id) ERR_FARMER_NOT_FOUND)
+    (match (map-get? equipment-registry { equipment-id: equipment-id })
+      equipment-data
+      (let ((rental-cost (* (get daily-rate equipment-data) rental-days))
+            (deposit (* rental-cost u2)))
+        (asserts! (get available equipment-data) ERR_EQUIPMENT_NOT_AVAILABLE)
+        (asserts! (not (is-eq renter-id (get owner-id equipment-data))) ERR_UNAUTHORIZED)
+        (try! (stx-transfer? deposit renter-id (get owner-id equipment-data)))
+        (map-set equipment-registry
+          { equipment-id: equipment-id }
+          (merge equipment-data { available: false }))
+        (map-set rental-records
+          { equipment-id: equipment-id, renter-id: renter-id }
+          {
+            start-block: stacks-block-height,
+            rental-rate: (get daily-rate equipment-data),
+            deposit-paid: deposit,
+            active: true
+          })
+        (ok rental-cost))
+      ERR_EQUIPMENT_NOT_FOUND)))
+
+(define-public (return-equipment (equipment-id uint))
+  (let ((renter-id tx-sender))
+    (match (map-get? rental-records { equipment-id: equipment-id, renter-id: renter-id })
+      rental-data
+      (begin
+        (asserts! (get active rental-data) ERR_NO_ACTIVE_RENTAL)
+        (match (map-get? equipment-registry { equipment-id: equipment-id })
+          equipment-data
+          (let ((refund-amount (/ (get deposit-paid rental-data) u2)))
+            (try! (stx-transfer? refund-amount (get owner-id equipment-data) renter-id))
+            (map-set equipment-registry
+              { equipment-id: equipment-id }
+              (merge equipment-data {
+                available: true,
+                total-rentals: (+ (get total-rentals equipment-data) u1),
+                total-earned: (+ (get total-earned equipment-data) (- (get deposit-paid rental-data) refund-amount))
+              }))
+            (map-set rental-records
+              { equipment-id: equipment-id, renter-id: renter-id }
+              (merge rental-data { active: false }))
+            (ok true))
+          ERR_EQUIPMENT_NOT_FOUND))
+      ERR_NO_ACTIVE_RENTAL)))
+
+(define-public (delist-equipment (equipment-id uint))
+  (let ((owner-id tx-sender))
+    (match (map-get? equipment-registry { equipment-id: equipment-id })
+      equipment-data
+      (begin
+        (asserts! (is-eq owner-id (get owner-id equipment-data)) ERR_NOT_EQUIPMENT_OWNER)
+        (asserts! (get available equipment-data) ERR_EQUIPMENT_ALREADY_RENTED)
+        (map-delete equipment-registry { equipment-id: equipment-id })
+        (ok true))
+      ERR_EQUIPMENT_NOT_FOUND)))
+
+(define-read-only (get-equipment-info (equipment-id uint))
+  (map-get? equipment-registry { equipment-id: equipment-id }))
+
+(define-read-only (get-rental-record (equipment-id uint) (renter-id principal))
+  (map-get? rental-records { equipment-id: equipment-id, renter-id: renter-id }))
