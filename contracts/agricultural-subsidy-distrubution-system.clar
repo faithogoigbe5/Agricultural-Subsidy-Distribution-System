@@ -28,6 +28,12 @@
 (define-constant ERR_NO_ACTIVE_RENTAL (err u120))
 (define-constant MIN_RENTAL_RATE u1000)
 
+(define-constant ERR_POOL_NOT_FOUND (err u121))
+(define-constant ERR_NOT_POOL_MEMBER (err u122))
+(define-constant ERR_POOL_VOTING_ENDED (err u123))
+(define-constant ERR_ALREADY_POOL_MEMBER (err u124))
+(define-constant MIN_POOL_CONTRIBUTION u5000000)
+
 (define-data-var contract-balance uint u0)
 (define-data-var total-farmers uint u0)
 (define-data-var total-subsidies-paid uint u0)
@@ -690,3 +696,98 @@
 
 (define-read-only (get-rental-record (equipment-id uint) (renter-id principal))
   (map-get? rental-records { equipment-id: equipment-id, renter-id: renter-id }))
+
+
+(define-map resource-pools
+  { pool-id: uint }
+  {
+    creator-id: principal,
+    pool-name: (string-ascii 50),
+    total-funds: uint,
+    member-count: uint,
+    created-block: uint,
+    active: bool
+  }
+)
+
+(define-map pool-members
+  { pool-id: uint, member-id: principal }
+  {
+    contribution: uint,
+    voting-power: uint,
+    joined-block: uint
+  }
+)
+
+(define-map pool-proposals
+  { pool-id: uint, proposal-id: uint }
+  {
+    recipient: principal,
+    amount: uint,
+    votes-for: uint,
+    votes-against: uint,
+    executed: bool,
+    deadline-block: uint
+  }
+)
+
+(define-data-var next-pool-id uint u1)
+
+(define-public (create-pool (pool-name (string-ascii 50)) (initial-contribution uint))
+  (let ((creator-id tx-sender)
+        (pool-id (var-get next-pool-id)))
+    (asserts! (is-farmer-verified creator-id) ERR_FARMER_NOT_FOUND)
+    (asserts! (>= initial-contribution MIN_POOL_CONTRIBUTION) ERR_INVALID_AMOUNT)
+    (try! (stx-transfer? initial-contribution creator-id (as-contract tx-sender)))
+    (map-set resource-pools
+      { pool-id: pool-id }
+      {
+        creator-id: creator-id,
+        pool-name: pool-name,
+        total-funds: initial-contribution,
+        member-count: u1,
+        created-block: stacks-block-height,
+        active: true
+      })
+    (map-set pool-members
+      { pool-id: pool-id, member-id: creator-id }
+      {
+        contribution: initial-contribution,
+        voting-power: initial-contribution,
+        joined-block: stacks-block-height
+      })
+    (var-set next-pool-id (+ pool-id u1))
+    (ok pool-id)))
+
+(define-public (join-pool (pool-id uint) (contribution uint))
+  (let ((member-id tx-sender))
+    (asserts! (is-farmer-verified member-id) ERR_FARMER_NOT_FOUND)
+    (asserts! (>= contribution MIN_POOL_CONTRIBUTION) ERR_INVALID_AMOUNT)
+    (match (map-get? resource-pools { pool-id: pool-id })
+      pool-data
+      (begin
+        (asserts! (get active pool-data) ERR_POOL_NOT_FOUND)
+        (asserts! (is-none (map-get? pool-members { pool-id: pool-id, member-id: member-id })) 
+                  ERR_ALREADY_POOL_MEMBER)
+        (try! (stx-transfer? contribution member-id (as-contract tx-sender)))
+        (map-set pool-members
+          { pool-id: pool-id, member-id: member-id }
+          {
+            contribution: contribution,
+            voting-power: contribution,
+            joined-block: stacks-block-height
+          })
+        (map-set resource-pools
+          { pool-id: pool-id }
+          (merge pool-data {
+            total-funds: (+ (get total-funds pool-data) contribution),
+            member-count: (+ (get member-count pool-data) u1)
+          }))
+        (ok true))
+      ERR_POOL_NOT_FOUND)))
+
+(define-read-only (get-pool-info (pool-id uint))
+  (map-get? resource-pools { pool-id: pool-id }))
+
+(define-read-only (get-pool-member (pool-id uint) (member-id principal))
+  (map-get? pool-members { pool-id: pool-id, member-id: member-id }))
